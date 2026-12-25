@@ -1,0 +1,111 @@
+# Complete GitHub Actions workflow for building GoriAI's independent ARM64
+# Termux bootstrap & custom APT repo for applicationId: com.localaistudio.
+# Place this in your forked termux-packages repo at .github/workflows/build-goriai-bootstrap.yml
+name: Build GoriAI ARM64 Bootstrap & APT Repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Android applicationId"
+        required: true
+        default: "com.localaistudio"
+      extra_packages:
+        description: "Space-separated extra packages to build"
+        required: false
+        default: "python nodejs git clang cmake ninja make openjdk-17 gradle aapt2 php ruby rust go"
+      apt_repo_url:
+        description: "Custom APT repository URL (optional)"
+        required: false
+        default: ""
+      build_apt_repo:
+        description: "Generate APT repo metadata with termux-apt-repo"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  build-bootstrap-aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout forked termux-packages
+        uses: actions/checkout@v4
+
+      - name: Free disk space for LLVM/OpenJDK/Rust builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h
+
+      - name: Configure custom package name & verify path lengths
+        run: |
+          PKG="${{ github.event.inputs.package_name }}"
+          ROOTFS="/data/data/${PKG}/files"
+          PREFIX="${ROOTFS}/usr"
+          echo "ROOTFS=${ROOTFS} (${#ROOTFS} chars)"
+          echo "PREFIX=${PREFIX} (${#PREFIX} chars)"
+          test "${#ROOTFS}" -le 86
+          test "${#PREFIX}" -le 90
+          sed -i "s/^TERMUX_APP__PACKAGE_NAME=.*/TERMUX_APP__PACKAGE_NAME=\"${PKG}\"/" scripts/properties.sh
+          grep -n "^TERMUX_APP__PACKAGE_NAME=" scripts/properties.sh
+
+      - name: Build aarch64 bootstrap inside Termux Docker builder
+        run: |
+          ./scripts/run-docker.sh ./clean.sh
+          ./scripts/run-docker.sh ./scripts/build-bootstraps.sh --architectures aarch64
+
+      - name: Patch custom APT sources.list & bootstrap version marker
+        run: |
+          mkdir -p goriai-dist/debs
+          OUT_ZIP="$(pwd)/goriai-dist/bootstrap-aarch64.zip"
+          cp -f bootstrap-aarch64.zip "$OUT_ZIP"
+          URL="${{ github.event.inputs.apt_repo_url }}"
+          WORK="$(mktemp -d)"
+          unzip -q "$OUT_ZIP" -d "$WORK"
+          if [ -n "$URL" ]; then
+            mkdir -p "$WORK/etc/apt"
+            printf "deb %s stable main\n" "$URL" > "$WORK/etc/apt/sources.list"
+          fi
+          printf "%s-bootstrap\n" "${{ github.event.inputs.package_name }}" > "$WORK/.goriai-bootstrap-version"
+          rm -f "$OUT_ZIP"
+          (cd "$WORK" && zip -rq "$OUT_ZIP" .)
+          rm -rf "$WORK"
+
+      - name: Audit bootstrap for stray com.termux references
+        run: |
+          AUDIT="$(mktemp -d)"
+          unzip -q goriai-dist/bootstrap-aarch64.zip -d "$AUDIT"
+          if grep -rIl "/data/data/com.termux/files/usr" "$AUDIT" | head -n 20; then
+            echo "WARNING: Found /data/data/com.termux/files/usr references above"
+          else
+            echo "OK: Zero com.termux prefix references found in text files."
+          fi
+          rm -rf "$AUDIT"
+
+      - name: Build extra ARM64 packages
+        if: ${{ github.event.inputs.extra_packages != '' }}
+        run: |
+          for pkg in ${{ github.event.inputs.extra_packages }}; do
+            echo "==> Building $pkg"
+            ./scripts/run-docker.sh ./build-package.sh -a aarch64 "$pkg"
+          done
+          cp -f output/*.deb goriai-dist/debs/ || true
+
+      - name: Generate custom APT repository
+        if: ${{ github.event.inputs.build_apt_repo }}
+        run: |
+          pip install --quiet termux-apt-repo
+          mkdir -p goriai-dist/apt-repo
+          if compgen -G "goriai-dist/debs/*.deb" >/dev/null; then
+            termux-apt-repo goriai-dist/debs goriai-dist/apt-repo stable main
+          fi
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd goriai-dist && sha256sum bootstrap-aarch64.zip > sha256sums.txt && (compgen -G "debs/*.deb" >/dev/null && sha256sum debs/*.deb >> sha256sums.txt || true))
+
+      - name: Upload GoriAI bootstrap & APT repo artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: goriai-bootstrap-aarch64
+          path: goriai-dist/
